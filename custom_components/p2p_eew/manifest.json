@@ -5,12 +5,12 @@
     "@TaketetuMcD"
   ],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["http", "media_source"],
   "documentation": "https://github.com/TaketetuMcD/home-assistant-p2p-eew",
   "integration_type": "service",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/TaketetuMcD/home-assistant-p2p-eew/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

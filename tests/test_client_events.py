@@ -1,16 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
-from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-
-COMPONENT_DIR = (
-    Path(__file__).parents[1] / "custom_components" / "p2p_eew"
-)
+COMPONENT_DIR = Path(__file__).parents[1] / "custom_components" / "p2p_eew"
 
 
 def _install_import_stubs() -> None:
@@ -163,6 +161,129 @@ class ClientEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [event[0] for event in hass.bus.events],
             [const.EVENT_WARNING, const.EVENT_CANCEL],
+        )
+        self.assertFalse(client.warning_active)
+
+    async def test_real_warning_interrupts_test_and_blocks_another_test(self):
+        hass, client = self._client()
+        self.assertTrue(await client.async_test_warning())
+        self.assertTrue(hass.bus.events[-1][1]["test"])
+        client._schedule_clear.assert_called_with("", const.TEST_CLEAR_SECONDS)
+
+        await client._handle_payload(_payload("m1", "e1", 1))
+        self.assertFalse(await client.async_test_warning())
+        self.assertFalse(client.last_warning["test"])
+        self.assertEqual(len(hass.bus.events), 2)
+        client._schedule_clear.assert_called_with("e1", const.AUTO_CLEAR_SECONDS)
+        await client._handle_payload(_payload("m2", "e1", 2, cancelled=True))
+        self.assertFalse(client.warning_active)
+        self.assertTrue(await client.async_test_warning())
+
+    async def test_old_cancel_does_not_stop_latest_audio(self):
+        hass, client = self._client()
+        await client._handle_payload(_payload("m1", "e1", 1))
+        await client._handle_payload(_payload("m2", "e2", 1))
+        # An unchanged report refreshes the sensor but does not start audio.
+        await client._handle_payload(_payload("m3", "e1", 2))
+        await client._handle_payload(_payload("m4", "e1", 3, cancelled=True))
+        self.assertFalse(hass.bus.events[-1][1]["is_current"])
+        self.assertTrue(client.warning_active)
+        self.assertEqual(client.last_warning["event_id"], "e2")
+        await client._handle_payload(_payload("m5", "e2", 2, cancelled=True))
+        self.assertTrue(hass.bus.events[-1][1]["is_current"])
+        self.assertTrue(hass.bus.events[-1][1]["was_active"])
+        self.assertFalse(client.warning_active)
+
+    async def test_latest_cancel_keeps_other_active_warning(self):
+        hass, client = self._client()
+        await client._handle_payload(_payload("m1", "e1", 1))
+        await client._handle_payload(_payload("m2", "e2", 1))
+        await client._handle_payload(_payload("m3", "e2", 2, cancelled=True))
+        self.assertTrue(hass.bus.events[-1][1]["is_current"])
+        self.assertTrue(client.warning_active)
+        self.assertEqual(client.last_warning["event_id"], "e1")
+        self.assertFalse(await client.async_test_warning())
+
+    async def test_no_replay_or_duplicate_stop_after_cancellation(self):
+        hass, client = self._client()
+        await client._handle_payload(_payload("m1", "e1", 1))
+        await client._handle_payload(_payload("m2", "e1", 3, cancelled=True))
+        await client._handle_payload(_payload("m3", "e1", 2, scale_to=60))
+        await client._handle_payload(_payload("m4", "e1", 4, cancelled=True))
+        self.assertFalse(client.warning_active)
+        self.assertEqual(
+            [e for e, _ in hass.bus.events], [const.EVENT_WARNING, const.EVENT_CANCEL]
+        )
+
+    async def test_cancel_after_expiry_does_not_stop_unrelated_playback(self):
+        hass, client = self._client()
+        await client._handle_payload(_payload("m1", "e1", 1))
+        client._clear_warning("e1")
+        self.assertTrue(await client.async_test_warning())
+        await client._handle_payload(_payload("m2", "e1", 2, cancelled=True))
+        self.assertFalse(hass.bus.events[-1][1]["was_active"])
+        self.assertTrue(client.last_warning["test"])
+
+    async def test_real_timers_are_independent_and_cancelled_on_unload(self):
+        hass = FakeHass()
+        hass.loop = asyncio.get_running_loop()
+        client = client_module.P2PEEWClient(hass, FakeEntry({}))
+        await client.async_test_warning()
+        test_timer = client._clear_timers[""]
+        await client._handle_payload(_payload("a", "e1", 1))
+        self.assertTrue(test_timer.cancelled())
+        first_timer = client._clear_timers["e1"]
+        await client._handle_payload(_payload("b", "e2", 1))
+        self.assertFalse(first_timer.cancelled())
+        await client._handle_payload(_payload("c", "e1", 2))
+        self.assertTrue(first_timer.cancelled())
+        second_timer = client._clear_timers["e2"]
+        client._clear_warning("e1")
+        self.assertEqual(client.last_warning["event_id"], "e2")
+        self.assertTrue(client.warning_active)
+        await client.async_stop()
+        self.assertTrue(second_timer.cancelled())
+        self.assertFalse(client._clear_timers)
+
+    async def test_recovery_leaves_most_recent_event_last(self):
+        hass, client = self._client()
+        recent = _payload("a", "newer", 1)
+        previous = _payload("b", "older", 1)
+        now = client_module.datetime.now(client_module.JST)
+        recent["issue"]["time"] = now.isoformat()
+        previous["issue"]["time"] = (
+            now - client_module.timedelta(seconds=15)
+        ).isoformat()
+        response = Mock(status=200, json=AsyncMock(return_value=[recent, previous]))
+        context = MagicMock()
+        context.__aenter__.return_value = response
+        with patch.object(client_module, "async_get_clientsession") as session:
+            session.return_value.get.return_value = context
+            await client._async_recover_recent_warning()
+        self.assertEqual(client.last_warning["event_id"], "newer")
+        self.assertEqual(
+            [data["event_id"] for _, data in hass.bus.events], ["older", "newer"]
+        )
+
+    async def test_recover_missed_cancel_on_reconnect(self):
+        hass, client = self._client()
+        real = _payload("a", "e1", 1)
+        await client._handle_payload(real)
+        cancellation = _payload("b", "e1", 2, cancelled=True)
+        unknown = _payload("c", "e2", 2, cancelled=True)
+        now = client_module.datetime.now(client_module.JST).isoformat()
+        for bulletin in (real, cancellation, unknown):
+            bulletin["issue"]["time"] = now
+        response = Mock(
+            status=200, json=AsyncMock(return_value=[real, cancellation, unknown])
+        )
+        context = MagicMock()
+        context.__aenter__.return_value = response
+        with patch.object(client_module, "async_get_clientsession") as session:
+            session.return_value.get.return_value = context
+            await client._async_recover_recent_warning()
+        self.assertEqual(
+            [e for e, _ in hass.bus.events], [const.EVENT_WARNING, const.EVENT_CANCEL]
         )
         self.assertFalse(client.warning_active)
 

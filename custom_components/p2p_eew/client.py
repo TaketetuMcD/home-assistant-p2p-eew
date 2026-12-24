@@ -4,11 +4,10 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from aiohttp import ClientWebSocketResponse, WSMsgType
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -29,7 +28,7 @@ from .const import (
     TEST_CLEAR_SECONDS,
     WS_URL,
 )
-from .matching import matching_areas, max_scale
+from .matching import matching_areas, max_scale, scale_label
 
 _LOGGER = logging.getLogger(__name__)
 JST = timezone(timedelta(hours=9))
@@ -68,10 +67,11 @@ class P2PEEWClient:
         self._listeners: set[Callable[[], None]] = set()
         self._stop = False
         self._ws: ClientWebSocketResponse | None = None
-        self._clear_task: asyncio.Task | None = None
+        self._active_warnings: dict[str, dict[str, Any]] = {}
+        self._clear_timers: dict[str, asyncio.TimerHandle] = {}
 
         # `id` removes duplicate delivery of exactly the same P2P message.
-        self._seen_ids: set[str] = set()
+        self._seen_ids: dict[str, None] = {}
 
         # IMPORTANT:
         # An eventId is added here ONLY AFTER the configured area actually
@@ -79,8 +79,9 @@ class P2PEEWClient:
         #   report 1: target absent -> no alert
         #   report 2: target added  -> first alert
         #   later reports           -> no duplicate alert
-        self._alerted_event_ids: set[str] = set()
-        self._event_max_scales: dict[str, int] = {}
+        # A cancelled event stays in the bounded history with a None value.
+        self._event_max_scales: dict[str, int | None] = {}
+        self._last_alert_id: str | None = None
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         self._listeners.add(callback)
@@ -147,8 +148,11 @@ class P2PEEWClient:
 
     async def async_stop(self) -> None:
         self._stop = True
-        if self._clear_task and not self._clear_task.done():
-            self._clear_task.cancel()
+        for timer in self._clear_timers.values():
+            timer.cancel()
+        self._clear_timers.clear()
+        self._active_warnings.clear()
+        self.warning_active = False
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         self._set_connected(False)
@@ -207,7 +211,7 @@ class P2PEEWClient:
             return
 
         now = datetime.now(JST)
-        newest_by_event: dict[str, dict[str, Any]] = {}
+        newest_by_event: dict[str, tuple[datetime, int, dict[str, Any]]] = {}
 
         for item in history:
             if not isinstance(item, dict) or item.get("code") != 556:
@@ -215,7 +219,9 @@ class P2PEEWClient:
             if item.get("test") is True:
                 continue
 
-            issue = item.get("issue") or {}
+            issue = item.get("issue")
+            if not isinstance(issue, dict):
+                continue
             event_id = str(issue.get("eventId") or "")
             if not event_id:
                 continue
@@ -228,37 +234,25 @@ class P2PEEWClient:
             if age < -30 or age > RECOVERY_MAX_AGE_SECONDS:
                 continue
 
-            old = newest_by_event.get(event_id)
-            if old is None:
-                newest_by_event[event_id] = item
-                continue
+            # Break time ties using the numeric bulletin number.
+            try:
+                serial = int(issue.get("serial") or 0)
+            except (TypeError, ValueError):
+                serial = 0
+            previous = newest_by_event.get(event_id)
+            if previous is None or (issue_dt, serial) > previous[:2]:
+                newest_by_event[event_id] = (issue_dt, serial, item)
 
-            old_issue = old.get("issue") or {}
-            old_dt = self._parse_issue_time(old_issue.get("time"))
-            if old_dt is None or issue_dt > old_dt:
-                newest_by_event[event_id] = item
-                continue
-
-            # If times are identical, prefer the larger serial when numeric.
-            if issue_dt == old_dt:
-                try:
-                    new_serial = int(issue.get("serial") or 0)
-                    old_serial = int(old_issue.get("serial") or 0)
-                except (TypeError, ValueError):
-                    new_serial = old_serial = 0
-                if new_serial > old_serial:
-                    newest_by_event[event_id] = item
-
-        for item in newest_by_event.values():
-            # Never resurrect an event whose newest information is cancellation.
-            if item.get("cancelled") is True:
-                continue
+        # History is usually newest first. Play the most recent event last.
+        for _, _, item in sorted(newest_by_event.values(), key=lambda row: row[:2]):
+            # A cancellation missed during an outage must stop an active alert.
+            # _handle_payload ignores cancellations we never alerted on.
             await self._handle_payload(item, recovered=True)
 
     async def _handle_payload(
         self, data: dict[str, Any], recovered: bool = False
     ) -> None:
-        if data.get("code") != 556:
+        if self._stop or not isinstance(data, dict) or data.get("code") != 556:
             return
 
         # P2P-side test bulletins are not real warnings.
@@ -269,24 +263,32 @@ class P2PEEWClient:
         if message_id:
             if message_id in self._seen_ids:
                 return
-            self._seen_ids.add(message_id)
+            self._seen_ids[message_id] = None
             if len(self._seen_ids) > 500:
-                self._seen_ids.pop()
+                del self._seen_ids[next(iter(self._seen_ids))]
 
-        issue = data.get("issue") or {}
+        issue = data.get("issue")
+        if not isinstance(issue, dict):
+            return
         event_id = str(issue.get("eventId") or "")
         serial = str(issue.get("serial") or "")
+
+        dedup_key = event_id or message_id or f"{issue.get('time')}:{serial}"
+        previous_max_scale = self._event_max_scales.get(dedup_key, -1)
+        if previous_max_scale is None:
+            # Late reports and duplicate cancellations must not play or stop audio.
+            return
 
         if data.get("cancelled") is True:
             # A cancellation for another region must not stop an automation
             # that this integration never started.
-            if not event_id or event_id not in self._alerted_event_ids:
+            if not event_id or event_id not in self._event_max_scales:
                 return
-            if event_id and event_id == self.last_warning.get("event_id"):
-                self.warning_active = False
-                if self._clear_task and not self._clear_task.done():
-                    self._clear_task.cancel()
-                self._notify()
+            self._event_max_scales[event_id] = None
+            is_current = self._last_alert_id == event_id
+            was_active = event_id in self._active_warnings
+            if was_active:
+                self._clear_warning(event_id)
             self.hass.bus.async_fire(
                 EVENT_CANCEL,
                 {
@@ -298,9 +300,10 @@ class P2PEEWClient:
                     "minimum_scale": self.min_scale,
                     "test": False,
                     "was_alerted": True,
+                    "is_current": is_current,
+                    "was_active": was_active,
                 },
             )
-            self._event_max_scales.pop(event_id, None)
             return
 
         # Evaluate all configured areas on EVERY report.
@@ -350,6 +353,7 @@ class P2PEEWClient:
             "longitude": hypocenter.get("longitude"),
             "max_scale_from": scale_from,
             "max_scale_to": scale_to,
+            "max_scale_label": scale_label(scale_from, scale_to),
             "area_filter": self.area_filter_label,
             "area_filters": self.areas,
             "selected_areas": self.areas,
@@ -372,21 +376,18 @@ class P2PEEWClient:
             "recovered_after_reconnect": recovered,
         }
 
-        # Every matching update refreshes sensor attributes and the active timer.
-        self.last_warning = details
-        self.warning_active = True
-        self._notify()
-        self._schedule_clear(AUTO_CLEAR_SECONDS)
+        # A real warning always supersedes a test, including its shorter timer.
+        if "" in self._active_warnings:
+            self._active_warnings.pop("")
+            if timer := self._clear_timers.pop("", None):
+                timer.cancel()
+        self._activate(dedup_key, details, AUTO_CLEAR_SECONDS)
 
         # Only NOW is the event considered alerted.
         # This is what guarantees "first report outside target, later report
         # inside target" still triggers exactly once.
-        dedup_key = event_id or message_id or f"{issue.get('time')}:{serial}"
-
-        previous_max_scale = self._event_max_scales.get(dedup_key, -1)
-        self._event_max_scales[dedup_key] = max(previous_max_scale, scale_to)
-
-        if dedup_key in self._alerted_event_ids:
+        if dedup_key in self._event_max_scales:
+            self._event_max_scales[dedup_key] = max(previous_max_scale, scale_to)
             if (
                 self.notify_intensity_increase
                 and scale_to > previous_max_scale
@@ -403,13 +404,14 @@ class P2PEEWClient:
                     previous_max_scale,
                     scale_to,
                 )
+                self._last_alert_id = event_id
                 self.hass.bus.async_fire(EVENT_UPDATE, update_details)
             return
 
-        self._alerted_event_ids.add(dedup_key)
-        if len(self._alerted_event_ids) > 200:
-            expired_key = self._alerted_event_ids.pop()
-            self._event_max_scales.pop(expired_key, None)
+        self._last_alert_id = event_id
+        self._event_max_scales[dedup_key] = scale_to
+        if len(self._event_max_scales) > 200:
+            del self._event_max_scales[next(iter(self._event_max_scales))]
 
         _LOGGER.warning(
             "EEW ALERT: event=%s serial=%s target=%s recovered=%s",
@@ -420,26 +422,37 @@ class P2PEEWClient:
         )
         self.hass.bus.async_fire(EVENT_WARNING, details)
 
-    def _schedule_clear(self, seconds: int) -> None:
-        if self._clear_task and not self._clear_task.done():
-            self._clear_task.cancel()
-
-        self._clear_task = self.hass.async_create_background_task(
-            self._async_clear_after(seconds),
-            "P2P EEW auto clear",
-        )
-
-    async def _async_clear_after(self, seconds: int) -> None:
-        try:
-            await asyncio.sleep(seconds)
-        except asyncio.CancelledError:
-            return
-
-        self.warning_active = False
+    def _activate(self, key: str, details: dict[str, Any], seconds: int) -> None:
+        """Refresh this event only. The newest matching report is displayed."""
+        self._active_warnings.pop(key, None)
+        self._active_warnings[key] = details
+        self.last_warning = details
+        self.warning_active = True
+        self._schedule_clear(key, seconds)
         self._notify()
 
-    async def async_test_warning(self) -> None:
-        now = datetime.now(timezone.utc)
+    def _schedule_clear(self, key: str, seconds: int) -> None:
+        if previous := self._clear_timers.get(key):
+            previous.cancel()
+        self._clear_timers[key] = self.hass.loop.call_later(
+            seconds, self._clear_warning, key
+        )
+
+    def _clear_warning(self, key: str) -> None:
+        """Cancelling or expiring one earthquake must not mask a second one."""
+        if timer := self._clear_timers.pop(key, None):
+            timer.cancel()
+        self._active_warnings.pop(key, None)
+        self.warning_active = bool(self._active_warnings)
+        if self.warning_active:
+            self.last_warning = next(reversed(self._active_warnings.values()))
+        self._notify()
+
+    async def async_test_warning(self) -> bool:
+        """Keep test audio and its shorter timer from interrupting a real alert."""
+        if self._stop or (self.warning_active and not self.last_warning.get("test")):
+            return False
+        now = datetime.now(UTC)
         event_id = f"TEST-{int(now.timestamp())}"
         test_area = self.areas[0] if self.areas else "テスト地域"
         test_scale_to = max(55, self.min_scale)
@@ -457,6 +470,7 @@ class P2PEEWClient:
             "longitude": None,
             "max_scale_from": test_scale_from,
             "max_scale_to": test_scale_to,
+            "max_scale_label": scale_label(test_scale_from, test_scale_to),
             "area_filter": self.area_filter_label,
             "area_filters": self.areas,
             "selected_areas": self.areas,
@@ -476,8 +490,7 @@ class P2PEEWClient:
             "recovered_after_reconnect": False,
         }
 
-        self.last_warning = details
-        self.warning_active = True
-        self._notify()
-        self._schedule_clear(TEST_CLEAR_SECONDS)
+        # An empty key is reserved for the local button, never a real event.
+        self._activate("", details, TEST_CLEAR_SECONDS)
         self.hass.bus.async_fire(EVENT_WARNING, details)
+        return True

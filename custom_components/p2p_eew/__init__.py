@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import shutil
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.util.file import WriteError, write_utf8_file
 
 from .client import P2PEEWClient
 from .const import (
@@ -25,8 +25,12 @@ BLUEPRINT_FILENAME = "eew_alarm.yaml"
 
 
 def _copy_file(source: Path, destination: Path) -> None:
+    # Automation setup may read this file concurrently during startup.
+    content = source.read_bytes()
+    if destination.is_file() and destination.read_bytes() == content:
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
+    write_utf8_file(str(destination), content, mode="wb")
 
 
 async def _async_install_managed_blueprint(hass: HomeAssistant) -> None:
@@ -43,7 +47,7 @@ async def _async_install_managed_blueprint(hass: HomeAssistant) -> None:
     try:
         await hass.async_add_executor_job(_copy_file, source, destination)
         _LOGGER.info("Installed EEW automation blueprint at %s", destination)
-    except OSError as err:
+    except (OSError, WriteError) as err:
         _LOGGER.error("Could not install EEW automation blueprint: %s", err)
 
 

@@ -22,7 +22,8 @@ P2P地震情報から**気象庁の緊急地震速報（警報）**をリアル�
 - 取消報で警報状態を解除し、Blueprintの音声再生を停止可能
 - WebSocket再接続時に直近の有効なEEWを履歴APIから補完
 - 警報・接続状態のbinary sensorと、動作確認用ボタンを提供
-- 音声警報用Automation Blueprintを同梱
+- [オリジナル6音と名曲2音](SOUNDS.md)を同梱。初回・震度上昇・テストの音をBlueprintで設定
+- 対象地域、予測最大震度、震源、発表時刻をHome Assistantの通知欄に表示可能
 - APIキー不要。Home AssistantのUIだけで設定・変更可能
 
 ## 必要環境
@@ -86,6 +87,7 @@ P2P地震情報から**気象庁の緊急地震速報（警報）**をリアル�
 | `55` | 6弱 |
 | `60` | 6強 |
 | `70` | 7 |
+| `99` | 上限が「〜程度以上」の場合（`scaleTo` のみ） |
 
 ## エンティティ
 
@@ -95,29 +97,43 @@ P2P地震情報から**気象庁の緊急地震速報（警報）**をリアル�
 | `接続` | binary sensor | P2P WebSocketへの接続状態 |
 | `EEWテスト` | button | 現在の設定を使ってテスト警報を発生 |
 
-テストはHome Assistant内部でだけ発生し、P2P地震情報へ送信されません。イベントデータの `test` が `true` になるため、実警報と区別できます。
+テストはHome Assistant内部でだけ発生し、P2P地震情報へ送信されません。イベントデータの `test` が `true` になるため、実警報と区別できます。実警報中はテストボタンを押しても警報音やタイマーを上書きしません。
 
 ## Automation Blueprint
 
-統合を読み込むと、同梱Blueprintが次の場所へ自動配置されます。
+音源の手動配置は不要です。**メディア → P2P EEW** から、テスト警報を発生させずに全8音を試聴できます。再生先を確認し、小さな音量からお試しください。
 
-```text
-/config/blueprints/automation/p2p_eew/eew_alarm.yaml
-```
+1. **設定 → オートメーションとシーン → Blueprint** を開きます。
+2. **緊急地震速報警報（P2P地震情報）** からオートメーションを作成します。
+3. 対象のスピーカー、初回警報の音、震度上昇時の音、音量を選びます。Media SourceとWAV再生、音量設定に対応したスピーカーを使用してください。
+4. 必要に応じて、取消時の再生停止とHome Assistantの通知を設定します。
+5. 周囲の人に知らせてから `EEWテスト` ボタンで動作を確認します。テストボタンは他のイベント連動オートメーションも起動します。
 
-1. Home Assistantの `/media` フォルダーに `eew_warning.wav` を置きます。
-2. **設定 → オートメーションとシーン → Blueprint** を開きます。
-3. **緊急地震速報警報（P2P地震情報）** からオートメーションを作成します。
-4. スピーカー、音量、音声ファイル、取消時に停止するかを選びます。
-5. `EEWテスト` ボタンで動作を確認します。
+| 場面 | 既定の音 | 既定の音量 |
+|---|---|---|
+| 条件を初めて満たした警報 | 閃光（自動） | 80% |
+| 予測最大震度が上がった続報 | 上昇（自動） | 警報と同じ |
+| EEWテスト | テスト専用の三音 | 警報の音量と25%の小さい方 |
 
-既定のMedia Source URIは次のとおりです。
+警報と続報には閃光、上昇、ビーコン、琴波、水晶、ウェストミンスターの鐘、ベートーヴェン「運命」から選べます。[音源一覧・試聴・権利について](SOUNDS.md)を参照してください。
 
-```text
-media-source://media_source/local/eew_warning.wav
-```
+- **テスト時の音量上限**は変更できます。実際の警報音を確認したいときは、テスト時の音を「初回警報と同じ音」または「震度上昇と同じ音」にします。再生後、スピーカーの音量は再生時の設定のままです。
+- **Home Assistantに通知を残す**をオンにすると、最新の通知に対象地域、予測最大震度、震源、発表時刻を表示します。直近の警報の取消時は取消表示に切り替えます。テストは別の通知になります。
+- **取消報で再生を停止**は既定でオンです。直近に通知した地震が警報状態の間に取り消されたときだけ、対象スピーカーに停止を指示します。機種によっては、その間に開始した別の再生も止まります。
 
-警告音ファイル自体は同梱していません。利用環境とスピーカーに適した音源を用意してください。
+### v0.5からの更新
+
+HACSで更新してHome Assistantを再起動し、**開発者ツール → YAML → オートメーション** で再読み込みしてから、既存のオートメーションを編集してください。設定済みのスピーカー、音量、音源URI、取消時の停止設定はそのまま使えます。テストは専用音と音量上限を使うようになります。
+
+「自動」では、次の順に使います。
+
+1. 「従来の警告音ファイル」欄に入力したWAVのURI（`alarm_file`）
+2. ローカルメディアの `eew_warning.wav` が存在する場合はそのファイル
+3. 同梱の初回音または震度上昇音
+
+同梱音を明示的に選べば既存のファイルを残したまま切り替えられます。手動で指定したURIが無効な場合は、欄を空にするか同梱音を選んでください。
+
+統合は `/config/blueprints/automation/p2p_eew/eew_alarm.yaml` を自動更新します。独自に編集する場合は別名で保存してください。
 
 ## イベント
 
@@ -127,7 +143,7 @@ media-source://media_source/local/eew_warning.wav
 | `p2p_eew_update` | 条件を満たした地震の予測最大震度が続報で上がったとき（設定で無効化可） |
 | `p2p_eew_cancel` | 通知済みの地震に取消報が届いたとき |
 
-主なイベントデータ:
+初回警報と震度上昇のイベントには、次のデータが含まれます。
 
 | キー | 内容 |
 |---|---|
@@ -136,6 +152,7 @@ media-source://media_source/local/eew_warning.wav
 | `hypocenter`, `magnitude`, `depth_km` | 震源名、マグニチュード、深さ |
 | `latitude`, `longitude` | 震源座標 |
 | `max_scale_from`, `max_scale_to` | 条件に合った地域の予測震度範囲 |
+| `max_scale_label` | 予測最大震度の表示用文字列（例：5弱、6弱程度以上、不明） |
 | `matched_area_names`, `areas` | 条件に合った地域名とP2Pの地域データ |
 | `arrival_times`, `kind_codes` | 地域別の主要動到達予測時刻と到達状況コード |
 | `selected_areas`, `minimum_scale` | 統合で設定した地域と最低震度 |
@@ -143,6 +160,8 @@ media-source://media_source/local/eew_warning.wav
 | `recovered_after_reconnect` | 再接続時の履歴補完なら `true` |
 
 `p2p_eew_update` には、直前までの最大値 `previous_max_scale_to` と更新理由 `update_reason` も含まれます。
+
+`p2p_eew_cancel` は取消対象の `event_id` と `serial`、地域設定、`was_alerted`、`is_current`（直近に通知した地震か）、`was_active`（取消直前までその地震が警報状態だったか）を返します。
 
 ### 独自Automationの例
 
@@ -155,14 +174,14 @@ triggers:
     event_type: p2p_eew_warning
 conditions:
   - condition: template
-    value_template: "{{ trigger.event.data.max_scale_to | int(-1) >= 45 }}"
+    value_template: "{{ not trigger.event.data.test and trigger.event.data.max_scale_to | int(-1) >= 45 }}"
 actions:
   - action: notify.mobile_app_your_phone
     data:
       title: "緊急地震速報"
       message: >-
         {{ trigger.event.data.hypocenter }}で地震。
-        対象地域の予測最大震度は{{ trigger.event.data.max_scale_to }}です。
+        対象地域の予測最大震度は{{ trigger.event.data.max_scale_label }}です。
 mode: single
 ```
 
@@ -177,7 +196,9 @@ mode: single
 3. 第3報: 選択地域が最低震度以上 → `p2p_eew_warning`
 4. 第4報: 条件は同じ → センサー属性だけ更新
 5. 第5報: 予測最大震度が上昇 → `p2p_eew_update`
-6. 取消報 → `p2p_eew_cancel`、警報センサーを解除
+6. 取消報 → `p2p_eew_cancel`、その地震の警報状態を解除
+
+地震ごとに警報の解除タイマーを管理します。他にも有効な地震があればセンサーはオンのまま、残っている警報のうち最後に受信したものを表示します。接続が切れている間に発表された取消報も、再接続時に履歴から取得できれば反映します。
 
 同一メッセージIDの重複配送は無視します。WebSocketが切断された場合は最大30秒まで間隔を延ばしながら再接続し、接続後に直近5分の履歴から有効な最新報を補完します。
 
@@ -191,7 +212,8 @@ mode: single
 
 ### 警報が鳴らない
 
-- まず `EEWテスト` ボタンでHome Assistant内のAutomation経路を確認してください。
+- **メディア → P2P EEW** で再生先を選び、まず単体の音源を試してください。スピーカーからHome Assistantの内部URLに接続できる必要があります。
+- `EEWテスト` ボタンの専用音でオートメーションを確認し、続いてテスト時の音を「初回警報と同じ音」に切り替えて音源設定を確認してください。
 - 選択した地域名と最低予測震度を確認してください。
 - 細分区域は `areas[].name` と完全一致する必要があります。
 - スピーカーが対応する音声形式、Media Source URI、音量を確認してください。
@@ -217,11 +239,13 @@ mode: single
 
 不具合報告や機能提案は[GitHub Issues](https://github.com/TaketetuMcD/home-assistant-p2p-eew/issues)へお願いします。報告時は、Home Assistantのバージョン、統合のバージョン、再現手順、個人情報を除いたログがあると調査しやすくなります。
 
-地域判定の単体テストはHome Assistant本体をインストールせず実行できます。
+地域判定、警報イベント、音声ファイルの単体テストはHome Assistant本体をインストールせず実行できます。
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+Home Assistant本体をインストールしたPython環境では、`python3 tests/ha_smoke.py` を別プロセスで実行できます。一時設定、ローカルHTTP、仮想スピーカー4台を使い、音源取得、Blueprintの再生・音量・取消、テスト操作を確認します。P2P地震情報の実配信には接続しません。
 
 ## License
 

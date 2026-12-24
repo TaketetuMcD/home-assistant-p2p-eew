@@ -25,5 +25,10 @@
         }
       }
     }
+  },
+  "exceptions": {
+    "test_during_warning": {
+      "message": "An earthquake warning is active. Wait until it clears before testing."
+    }
   }
 }

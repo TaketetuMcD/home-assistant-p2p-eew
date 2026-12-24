@@ -3,6 +3,7 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -36,4 +37,8 @@ class P2PEEWTestButton(ButtonEntity):
         )
 
     async def async_press(self) -> None:
-        await self.client.async_test_warning()
+        if not await self.client.async_test_warning():
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="test_during_warning",
+            )

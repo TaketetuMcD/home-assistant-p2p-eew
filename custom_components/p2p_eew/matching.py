@@ -136,3 +136,16 @@ def parse_scale(value: Any) -> int:
 def max_scale(areas: list[dict[str, Any]], key: str) -> int:
     """Return the greatest intensity code for a list of P2P areas."""
     return max((parse_scale(area.get(key)) for area in areas), default=-1)
+
+
+def scale_label(scale_from: int, scale_to: int) -> str:
+    """Display the maximum forecast without treating P2P code 99 as a number."""
+    labels = {
+        0: "0", 10: "1", 20: "2", 30: "3", 40: "4",
+        45: "5弱", 50: "5強", 55: "6弱", 60: "6強", 70: "7",
+    }
+    if scale_to == 99:
+        if scale_from in labels:
+            return f"{labels[scale_from]}程度以上"
+        return "上限不明"
+    return labels.get(scale_to, "不明")

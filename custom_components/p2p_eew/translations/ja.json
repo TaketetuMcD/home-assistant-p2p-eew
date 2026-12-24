@@ -25,5 +25,10 @@
         }
       }
     }
+  },
+  "exceptions": {
+    "test_during_warning": {
+      "message": "警報中はEEWテストを実行できません。"
+    }
   }
 }

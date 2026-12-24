@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import unittest
-
+from pathlib import Path
 
 MODULE_PATH = (
     Path(__file__).parents[1]
@@ -84,6 +83,14 @@ class AreaMatchingTests(unittest.TestCase):
 
 
 class ScaleTests(unittest.TestCase):
+    def test_scale_label(self) -> None:
+        self.assertEqual(matching.scale_label(40, 45), "5弱")
+        self.assertEqual(matching.scale_label(50, 60), "6強")
+        self.assertEqual(matching.scale_label(55, 99), "6弱程度以上")
+        self.assertEqual(matching.scale_label(-1, 99), "上限不明")
+        self.assertEqual(matching.scale_label(0, 0), "0")
+        self.assertEqual(matching.scale_label(-1, -1), "不明")
+
     def test_parse_scale_handles_invalid_values(self) -> None:
         self.assertEqual(matching.parse_scale("55"), 55)
         self.assertEqual(matching.parse_scale(None), -1)

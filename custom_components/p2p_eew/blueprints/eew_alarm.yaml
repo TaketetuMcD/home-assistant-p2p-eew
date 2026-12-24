@@ -1,9 +1,10 @@
 blueprint:
   name: 緊急地震速報警報（P2P地震情報）
   description: >
-    初回警報または予測震度が上がった続報を受けたら、指定したメディアプレーヤーで
-    警告音を再生します。取消報では再生を停止できます。
-    統合の「EEWテスト」ボタンでも初回警報と同じ動作を確認できます。
+    初回警報と予測震度が上がった続報で音を鳴らします。
+    「メディア → P2P EEW」で各音を試聴できます。
+    EEWテストボタンは既定で専用音を小さめの音量で再生します。
+    周囲の方に知らせてからテストしてください。
   domain: automation
   input:
     player:
@@ -12,17 +13,91 @@ blueprint:
         target:
           entity:
             domain: media_player
+    warning_sound:
+      name: 初回警報の音
+      description: 自動では従来の警告音ファイルを優先し、未設定なら「閃光」を使います。
+      default: auto
+      selector:
+        select:
+          mode: dropdown
+          options:
+            - label: 自動（従来の音源または閃光）
+              value: auto
+            - label: 閃光 · 響きの重なる三音
+              value: warning.wav
+            - label: 上昇 · 駆け上がるチャイム
+              value: update.wav
+            - label: ビーコン · 電子パルス
+              value: beacon.wav
+            - label: 琴波 · 弦の響き
+              value: koto.wav
+            - label: 水晶 · ガラスの響き
+              value: glass.wav
+            - label: ウェストミンスターの鐘 · 学校のチャイム
+              value: westminster.wav
+            - label: ベートーヴェン「運命」 · 冒頭
+              value: fifth.wav
+    update_sound:
+      name: 予測震度が上がったときの音
+      description: 統合の続報通知が有効な場合に再生します。
+      default: auto
+      selector:
+        select:
+          mode: dropdown
+          options:
+            - label: 自動（従来の音源または上昇）
+              value: auto
+            - label: 初回警報と同じ音
+              value: same
+            - label: 閃光 · 響きの重なる三音
+              value: warning.wav
+            - label: 上昇 · 駆け上がるチャイム
+              value: update.wav
+            - label: ビーコン · 電子パルス
+              value: beacon.wav
+            - label: 琴波 · 弦の響き
+              value: koto.wav
+            - label: 水晶 · ガラスの響き
+              value: glass.wav
+            - label: ウェストミンスターの鐘 · 学校のチャイム
+              value: westminster.wav
+            - label: ベートーヴェン「運命」 · 冒頭
+              value: fifth.wav
     alarm_file:
-      name: 警告音ファイル
+      name: 従来の警告音ファイル（任意）
       description: >
-        Home AssistantのMediaフォルダに eew_warning.wav を置いた場合は、
-        既定値のままで使えます。
-      default: media-source://media_source/local/eew_warning.wav
+        音が「自動」の場合のみ使用するWAVのURIです。空欄でも
+        /media/eew_warning.wav があれば従来どおり優先します。
+      default: ""
       selector:
         text:
     volume:
-      name: 音量
+      name: 警報の音量
+      description: 再生後もスピーカーの音量はこの値のままです。
       default: 0.8
+      selector:
+        number:
+          min: 0
+          max: 1
+          step: 0.05
+          mode: slider
+    test_sound:
+      name: EEWテストボタンの音
+      default: test
+      selector:
+        select:
+          mode: dropdown
+          options:
+            - label: テスト専用 · やわらかな三音
+              value: test
+            - label: 初回警報と同じ音
+              value: warning
+            - label: 震度上昇と同じ音
+              value: update
+    test_volume:
+      name: テスト時の音量上限
+      description: 警報の音量とこの値のうち、小さい方を使います。
+      default: 0.25
       selector:
         number:
           min: 0
@@ -31,8 +106,14 @@ blueprint:
           mode: slider
     stop_on_cancel:
       name: 取消報で再生を停止
-      description: 対象にした緊急地震速報の取消報を受けた場合に停止します。
+      description: 直近の警報に対する取消報でスピーカーを停止します。
       default: true
+      selector:
+        boolean:
+    show_notification:
+      name: Home Assistantに通知を残す
+      description: 対象地域・予測最大震度・震源を表示し、続報や取消報で更新します。
+      default: false
       selector:
         boolean:
 
@@ -47,20 +128,76 @@ triggers:
     event_type: p2p_eew_cancel
     id: cancel
 
-conditions: []
-
 variables:
   stop_on_cancel_enabled: !input stop_on_cancel
+  notify_enabled: !input show_notification
+  warning_sound: !input warning_sound
+  update_sound: !input update_sound
+  test_sound: !input test_sound
+  alarm_file: !input alarm_file
+  volume: !input volume
+  test_volume: !input test_volume
+  is_test: "{{ trigger.event is not defined or trigger.event.data.test | default(false) }}"
+  warning_uri: >-
+    {% if warning_sound == 'auto' %}
+      {{ (alarm_file | trim) or 'media-source://p2p_eew/auto_warning' }}
+    {% else %}
+      media-source://p2p_eew/{{ warning_sound }}
+    {% endif %}
+  update_uri: >-
+    {% if update_sound == 'same' %}
+      {{ warning_uri }}
+    {% elif update_sound == 'auto' %}
+      {{ (alarm_file | trim) or 'media-source://p2p_eew/auto_update' }}
+    {% else %}
+      media-source://p2p_eew/{{ update_sound }}
+    {% endif %}
+
+# An older earthquake's cancellation must not interrupt a newer playback
+# sequence in restart mode, even between volume_set and play_media.
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.id | default('') != 'cancel' or
+         trigger.event.data.is_current | default(true) }}
 
 actions:
+  - if:
+      - condition: template
+        value_template: "{{ notify_enabled and trigger.event is defined }}"
+    then:
+      - action: persistent_notification.create
+        continue_on_error: true
+        data:
+          notification_id: "{{ 'p2p_eew_test' if is_test else 'p2p_eew_warning' }}"
+          title: >-
+            {% if is_test %}【テスト】緊急地震速報
+            {% elif trigger.id == 'cancel' %}【取消】緊急地震速報
+            {% elif trigger.id == 'update' %}【予測震度上昇】緊急地震速報
+            {% else %}緊急地震速報{% endif %}
+          message: |-
+            {% set d = trigger.event.data %}
+            {% if trigger.id == 'cancel' %}
+              この緊急地震速報は取り消されました。
+            {% else %}
+              対象：{{ d.matched_area_names | default([]) | select | join('、') or '地域不明' }}
+
+              予測最大震度：{{ d.max_scale_label | default('不明') }}
+
+              震源：{{ d.hypocenter | default('不明', true) }}
+
+              発表：{{ d.issue_time | default('不明', true) }}
+            {% endif %}
   - choose:
       - conditions:
-          - condition: trigger
-            id: cancel
+          - condition: template
+            value_template: "{{ trigger.id | default('') == 'cancel' }}"
         sequence:
           - if:
               - condition: template
-                value_template: "{{ stop_on_cancel_enabled }}"
+                value_template: >-
+                  {{ stop_on_cancel_enabled and
+                     trigger.event.data.was_active | default(true) }}
             then:
               - action: media_player.media_stop
                 target: !input player
@@ -68,12 +205,19 @@ actions:
       - action: media_player.volume_set
         target: !input player
         data:
-          volume_level: !input volume
-
+          volume_level: "{{ [volume, test_volume] | min if is_test else volume }}"
       - action: media_player.play_media
         target: !input player
         data:
-          media_content_id: !input alarm_file
+          media_content_id: >-
+            {% set cue = test_sound if is_test else trigger.id %}
+            {% if cue == 'test' %}
+              media-source://p2p_eew/test.wav
+            {% elif cue == 'update' %}
+              {{ update_uri }}
+            {% else %}
+              {{ warning_uri }}
+            {% endif %}
           media_content_type: audio/wav
 
 mode: restart
